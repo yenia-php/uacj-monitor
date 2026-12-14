@@ -801,3 +801,4 @@ def resumen_estado(cfg, estado, resultados):
 
 if __name__ == '__main__':
     main()
+
