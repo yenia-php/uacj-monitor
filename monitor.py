@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-UACJ Monitor v5 (local)
+UACJ Monitor v6 (local)
 =======================
 Revisa el portal de inscripciones y toma el mejor grupo disponible segun
 la lista de prioridad de cada materia (ver config.ini).
@@ -62,7 +62,8 @@ MAX_LOGS       = 300
 
 # Materias que se monitorean: (id en config.ini, nombre para mostrar, clave por defecto)
 MATERIAS = [
-    ('PRUEBA', 'CALCULO III (PRUEBA B->A)', 'CBE-9930-24'),
+    ('CALCULO3', 'CALCULO III', 'CBE-9930-24'),
+    ('FISICA',   'FISICA PARA LA INGENIERIA I', 'CBE-9925-24'),
 ]
 
 # Controles ASP.NET del portal (verificados en el HTML real)
@@ -360,7 +361,9 @@ def leer_proyecto(soup):
 class Portal:
     def __init__(self, base_url, sesion=None):
         self.base = base_url.rstrip('/')
+        self._inyectada = sesion is not None
         self.s = sesion or crear_sesion()
+        self.cred = None
 
     def enviar(self, soup, target, arg, extra=None):
         """Postback ASP.NET al action del formulario de la pagina actual."""
@@ -370,7 +373,13 @@ class Portal:
         r = req(self.s, 'POST', url, data=postback(soup, target, arg, extra))
         return parse(r.text)
 
+    def sesion_fresca(self):
+        """Portal nuevo (sesion y cookies nuevas) para comprobar lo realmente guardado."""
+        p = Portal(self.base, self.s if self._inyectada else None)
+        return p
+
     def login(self, usuario, clave):
+        self.cred = (usuario, clave)
         r = req(self.s, 'GET', self.base + '/')
         datos = campos(parse(r.text))
         datos.update({'txtUsuario': usuario, 'txtClave': clave,
@@ -466,7 +475,7 @@ def buscar_para_alta(portal, soup_proy, clave, candidatos):
 
 
 def guardar_y_verificar(portal, soup_tras_accion, clave, letra, log):
-    """Guarda cambios y relee el proyecto para confirmar que el grupo quedo."""
+    """Guarda cambios y confirma con una SESION NUEVA que el grupo quedo guardado."""
     soup_p = portal.a_proyecto(soup_tras_accion)
     borrador = (leer_proyecto(soup_p) or {}).get(clave)
     log(f"  Borrador del proyecto: {('Grupo ' + borrador['grupo']) if borrador else 'la materia no aparece'}")
@@ -474,6 +483,21 @@ def guardar_y_verificar(portal, soup_tras_accion, clave, letra, log):
     soup_fin = portal.a_proyecto(soup_g)
     fila = (leer_proyecto(soup_fin) or {}).get(clave)
     ok = bool(fila and fila['grupo'].strip().upper() == letra.upper())
+    # Comprobacion independiente: sesion nueva, login nuevo, lectura desde cero
+    if ok and portal.cred:
+        try:
+            p2 = portal.sesion_fresca()
+            soup2 = p2.login(*portal.cred)
+            fila2 = (leer_proyecto(soup2) or {}).get(clave)
+            p2.logout(soup2)
+            if fila2 and fila2['grupo'].strip().upper() == letra.upper():
+                log(f"  Reconfirmado con sesion nueva: Grupo {fila2['grupo']}")
+            else:
+                log(f"  ATENCION: con sesion nueva el portal muestra "
+                    f"{('Grupo ' + fila2['grupo']) if fila2 else 'que la materia no esta'}: el cambio NO quedo guardado")
+                ok, fila = False, fila2
+        except Exception as e:
+            log(f"  (No pude reconfirmar con sesion nueva: {e}. Revisa el portal.)")
     return ok, fila, soup_fin
 
 
@@ -665,7 +689,7 @@ def main(sesion=None):
         return
 
     try:
-        log(f"UACJ Monitor v5 - {ahora().strftime('%d/%m/%Y %H:%M')}")
+        log(f"UACJ Monitor v6 - {ahora().strftime('%d/%m/%Y %H:%M')}")
 
         try:
             cfg = cargar_config()
