@@ -53,6 +53,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if python -c "import json,sys; sys.exit(0 if json.load(open('estado.json')).get('PRUEBA',{}).get('completo') else 1)"; then
+          if python -c "import json,sys; e=json.load(open('estado.json')); sys.exit(0 if all(e.get(k,{}).get('completo') for k in ('CALCULO3','FISICA')) else 1)"; then
             gh workflow disable "UACJ Monitor" --repo "$GITHUB_REPOSITORY"
           fi
