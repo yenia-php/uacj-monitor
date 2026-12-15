@@ -33,6 +33,7 @@ jobs:
           UACJ_CLAVE: ${{ secrets.UACJ_CLAVE }}
           DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN }}
           DISCORD_CHANNEL_ID: ${{ secrets.DISCORD_CHANNEL_ID }}
+          DISCORD_LOG_CHANNEL_ID: ${{ secrets.DISCORD_LOG_CHANNEL_ID }}
           UACJ_TZ: America/Ojinaga
         run: python monitor.py
 
@@ -56,3 +57,4 @@ jobs:
           if python -c "import json,sys; e=json.load(open('estado.json')); sys.exit(0 if all(e.get(k,{}).get('completo') for k in ('CALCULO3','FISICA')) else 1)"; then
             gh workflow disable "UACJ Monitor" --repo "$GITHUB_REPOSITORY"
           fi
+
