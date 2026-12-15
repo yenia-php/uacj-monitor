@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-UACJ Monitor v6 (local)
+UACJ Monitor v7 (local)
 =======================
 Revisa el portal de inscripciones y toma el mejor grupo disponible segun
 la lista de prioridad de cada materia (ver config.ini).
@@ -568,6 +568,56 @@ def procesar_materia(portal, mat, soup_proy, log):
 # --------------------------------------------------------------------------
 #  AVISOS Y REGISTROS
 # --------------------------------------------------------------------------
+
+# --------------------------------------------------------------------------
+#  CANAL DE REGISTRO (Discord, sin notificaciones)
+# --------------------------------------------------------------------------
+def registrar(tag, titulo, lineas=None):
+    """Una linea de bitacora en el canal de registro. Mensaje silencioso (sin push).
+    Los TAGS ([OK] [CAMBIO] [ERROR] [PAUSA] [FIN]) los lee el vigilante."""
+    token, canal = os.environ.get('DISCORD_TOKEN'), os.environ.get('DISCORD_LOG_CHANNEL_ID')
+    if not token or not canal:
+        return
+    corrida = os.environ.get('GITHUB_RUN_NUMBER', '-')
+    txt = f"[{tag}] #{corrida} {ahora().strftime('%d/%m %H:%M')} - {titulo}"
+    if lineas:
+        txt += '\n' + '\n'.join(lineas)
+    try:
+        requests.post(f"https://discord.com/api/v10/channels/{canal}/messages",
+                      headers={'Authorization': f'Bot {token}'},
+                      json={'content': txt[:1900], 'flags': 4096},     # 4096 = SUPPRESS_NOTIFICATIONS
+                      timeout=15)
+    except Exception:
+        pass
+
+
+def lineas_materias(cfg, estado, resultados):
+    out = []
+    for m in cfg['materias']:
+        e = estado.get(m['id'], {})
+        if e.get('completo') and m['id'] not in resultados:
+            out.append(f"- {m['nombre']}: lista (ya en tu grupo ideal)")
+            continue
+        if not m['activa']:
+            continue
+        r = resultados.get(m['id'])
+        if not r:
+            continue
+        est = {'SIN_LUGAR': 'sin lugar', 'COMPLETO': 'lista', 'CAMBIO_OK': 'CAMBIADA',
+               'NO_CONFIRMADO': 'NO CONFIRMADA', 'ERROR': 'ERROR'}.get(r['estado'], r['estado'])
+        grupos = []
+        for d in r['detalle']:
+            mm = re.match(r"Grupo (\S+?)(?: \(.*?\))?: (CON LUGAR|bloqueado, sin lugar)"
+                          r" \(cupo (\d+), preinscritos (\d+)", d)
+            if mm:
+                grupos.append(f"{mm.group(1)} {'LIBRE' if mm.group(2) == 'CON LUGAR' else 'lleno'} {mm.group(4)}/{mm.group(3)}")
+        extra = ' | ' + ', '.join(grupos) if grupos else ''
+        if r['estado'] == 'ERROR':
+            extra = ' | ' + ' '.join(r['detalle'])[:200]
+        out.append(f"- {m['nombre']}: {est}{extra}")
+    return out
+
+
 def avisar_discord(texto):
     token, canal = os.environ.get('DISCORD_TOKEN'), os.environ.get('DISCORD_CHANNEL_ID')
     if not token or not canal:
@@ -689,13 +739,14 @@ def main(sesion=None):
         return
 
     try:
-        log(f"UACJ Monitor v6 - {ahora().strftime('%d/%m/%Y %H:%M')}")
+        log(f"UACJ Monitor v7 - {ahora().strftime('%d/%m/%Y %H:%M')}")
 
         try:
             cfg = cargar_config()
         except Exception as e:
             log(f"ERROR DE CONFIGURACION: {e}")
             heartbeat("ERROR DE CONFIGURACION", [str(e)])
+            registrar("ERROR", "Error de configuracion", [str(e)])
             guardar_log(lines)
             return
 
@@ -707,6 +758,7 @@ def main(sesion=None):
         if pausa is not None and abs(pausa - mtime_config()) < 0.01:
             log("PAUSADO: el portal rechazo tu usuario/contrasena. Corrige config.ini y guardalo para reanudar.")
             heartbeat("PAUSADO - CONTRASENA RECHAZADA", ["Edita config.ini, corrige la CLAVE y guarda el archivo."])
+            registrar("PAUSA", "Monitor pausado: contrasena rechazada")
             guardar_log(lines)
             return
 
@@ -715,6 +767,7 @@ def main(sesion=None):
         if not activas:
             log("Nada que monitorear: todas las materias estan completas o desactivadas.")
             heartbeat("TODO COMPLETO", resumen_estado(cfg, estado, {}))
+            registrar("FIN", "Todas las materias estan completas. Monitor terminado.")
             guardar_log(lines)
             return
 
@@ -736,11 +789,13 @@ def main(sesion=None):
                              "el monitor se reanuda solo."], 'PAUSADO')
             guardar_estado(estado)
             heartbeat("LOGIN RECHAZADO", [str(e)])
+            registrar("PAUSA" if estado.get('_fallos_login', 0) >= 2 else "ERROR", "Login rechazado (" + str(estado.get('_fallos_login', 0)) + "/2)", [str(e)])
             guardar_log(lines)
             return
         except Exception as e:
             log(f"ERROR EN LOGIN: {e}")
             heartbeat("ERROR EN LOGIN (se reintenta en el siguiente ciclo)", [str(e)])
+            registrar("ERROR", "No pude entrar al portal (se reintenta)", [str(e)[:300]])
             guardar_log(lines)
             return
 
@@ -772,10 +827,19 @@ def main(sesion=None):
         if cambios:
             aviso_cambios(cambios, lines)
             heartbeat("CAMBIO REALIZADO", resumen_estado(cfg, estado, resultados))
+            if all(c['confirmado'] for c in cambios):
+                registrar("CAMBIO", "CAMBIO DE GRUPO realizado y confirmado", lineas_materias(cfg, estado, resultados))
+            else:
+                registrar("ERROR", "Cambio hecho pero NO confirmado: revisa el portal", lineas_materias(cfg, estado, resultados))
+            if all(estado.get(m['id'], {}).get('completo') for m in cfg['materias'] if m['activa']):
+                registrar("FIN", "Todas las materias estan completas. Monitor terminado.")
         else:
             hay_error = any(r['estado'] == 'ERROR' for r in resultados.values())
             heartbeat("CON ERRORES EN ALGUNA MATERIA" if hay_error else "OK - SIN CAMBIOS",
                       resumen_estado(cfg, estado, resultados))
+            registrar("ERROR" if hay_error else "OK",
+                      "Revision con errores" if hay_error else "Revision completada",
+                      lineas_materias(cfg, estado, resultados))
         guardar_log(lines)
 
     finally:
@@ -801,4 +865,3 @@ def resumen_estado(cfg, estado, resultados):
 
 if __name__ == '__main__':
     main()
-
