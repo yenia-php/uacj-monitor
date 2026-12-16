@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-UACJ Monitor v7 (local)
+UACJ Monitor v10 (local)
 =======================
 Revisa el portal de inscripciones y toma el mejor grupo disponible segun
 la lista de prioridad de cada materia (ver config.ini).
@@ -52,10 +52,12 @@ except ImportError:
 #  RUTAS
 # --------------------------------------------------------------------------
 SCRIPT_DIR     = os.environ.get('UACJ_HOME') or os.path.dirname(os.path.abspath(__file__))
-CONFIG_FILE    = os.path.join(SCRIPT_DIR, 'config.ini')
-ESTADO_FILE    = os.path.join(SCRIPT_DIR, 'estado.json')
+CONFIG_FILE    = os.environ.get('UACJ_CONFIG') or os.path.join(SCRIPT_DIR, 'config.ini')
+ESTADO_FILE    = os.environ.get('UACJ_ESTADO') or os.path.join(SCRIPT_DIR, 'estado.json')
+NOMBRE         = os.environ.get('UACJ_NOMBRE', '').strip()      # etiqueta de la usuaria (varias cuentas)
+TODOS_ESTADOS  = [x.strip() for x in os.environ.get('UACJ_TODOS_ESTADOS', '').split(',') if x.strip()]
 LOG_DIR        = os.path.join(SCRIPT_DIR, 'logs')
-LOCK_FILE      = os.path.join(SCRIPT_DIR, '_monitor.lock')
+LOCK_FILE      = os.path.join(SCRIPT_DIR, '_monitor' + ('_' + re.sub(r'\W', '', NOMBRE) if NOMBRE else '') + '.lock')
 HEARTBEAT_FILE = os.path.join(SCRIPT_DIR, 'ultimo_chequeo.txt')
 LOCK_MAX_AGE   = 5 * 60
 MAX_LOGS       = 300
@@ -163,14 +165,22 @@ def cargar_config():
     clave = (os.environ.get('UACJ_CLAVE') or c.get('CLAVE', '')).strip()
     if clave in ('', 'PON_TU_CONTRASENA_AQUI'):
         raise PortalError("Falta escribir tu CLAVE (contrasena) en config.ini.")
+    # Lista de materias: MATERIAS_IDS = CALCULO3, FISICA  (si no existe, las de siempre)
+    por_defecto = {m_id: (nom, cl) for m_id, nom, cl in MATERIAS}
+    ids = [x.strip().upper() for x in c.get('MATERIAS_IDS', '').split(',') if x.strip()] or [m_id for m_id, _, _ in MATERIAS]
     materias = []
-    for mid, nombre, clave_def in MATERIAS:
+    for mid in ids:
+        nom_def, clave_def = por_defecto.get(mid, (mid, ''))
+        clave_mat = c.get(f'{mid}_CLAVE', clave_def).strip().upper()
+        if not clave_mat:
+            raise PortalError(f"Falta {mid}_CLAVE en {os.path.basename(CONFIG_FILE)}.")
         materias.append({
             'id': mid,
-            'nombre': nombre,
+            'nombre': c.get(f'{mid}_NOMBRE', nom_def).strip(),
             'activa': c.getboolean(f'MONITOREAR_{mid}', True),
-            'clave': c.get(f'{mid}_CLAVE', clave_def).strip().upper(),
+            'clave': clave_mat,
             'grupos': parse_grupos(c.get(f'{mid}_GRUPOS_PRIORIDAD', '')),
+            'empalma': [x.strip().upper() for x in c.get(f'{mid}_EMPALMA_CON', '').split(',') if x.strip()],
         })
     return {
         'base_url': c.get('BASE_URL', 'https://escolar.uacj.mx/Inscripciones').strip().rstrip('/'),
@@ -444,34 +454,62 @@ def buscar_para_cambio(portal, soup_proy, actual, candidatos):
     return elegido, lineas, soup_cb
 
 
+def _fila_materia(soup, clave):
+    """Fila de la oferta de materias cuya columna Clave es `clave` -> (casilla o None) | 'NO'."""
+    for tr in soup.find_all('tr'):
+        celdas = [c.get_text(strip=True).upper() for c in tr.find_all('td', recursive=False)]
+        if clave in celdas:
+            chk = tr.find('input', attrs={'type': 'checkbox', 'name': re.compile('chkMateria')})
+            return chk if chk is not None else 'SIN_CASILLA'
+    return 'NO'
+
+
+def _enlace_grupos(soup):
+    """Destino real del enlace 'Grupos (...)' del menu de materias (por si cambia entre pestanas)."""
+    for a in soup.find_all('a', href=re.compile('mnuMaterias')):
+        if a.get_text(strip=True).lower().startswith('grupos'):
+            m_ = re.search(r"__doPostBack\('([^']+)','([^']*)'\)", a.get('href', ''))
+            if m_:
+                return m_.group(1), m_.group(2)
+    return T_MENU_MAT, 'S'
+
+
 def buscar_para_alta(portal, soup_proy, clave, candidatos):
     soup_mat = portal.enviar(soup_proy, T_MENU_PRY, 'M')
-    tabla_m = soup_mat.find('table', id=lambda x: x and 'gvOfertaMaterias' in str(x))
-    if tabla_m is None:
+    if soup_mat.find('table', id=lambda x: x and 'gvOfertaMaterias' in str(x)) is None:
         raise PortalError("No cargo la Oferta de Materias.")
 
-    fila_ok, chk = False, None
-    for row in tabla_m.find_all('tr', recursive=False)[1:]:
-        celdas = [c.get_text(strip=True).upper() for c in row.find_all('td', recursive=False)]
-        if clave in celdas:
-            fila_ok = True
-            chk = row.find('input', attrs={'type': 'checkbox', 'name': re.compile('chkMateria')})
-            break
-    if not fila_ok:
-        return None, [f"{clave} no aparece en la pestana Obligatorias "
-                      f"(puede estar en Optativas o No viables, o aun no se abre)"], None
-    if chk is None or chk.get('disabled'):
-        return None, [f"{clave} aparece pero su casilla esta bloqueada "
-                      f"(aun no puedes inscribirla)"], None
+    lineas, soup_hit, chk = [], None, None
+    soup_act = soup_mat
+    for pestana, nombre in (('O', 'Obligatorias'), ('P', 'Optativas'), ('N', 'No viables')):
+        if pestana != 'O':
+            try:
+                soup_act = portal.enviar(soup_act, T_MENU_MAT, pestana)
+            except PortalError as e:
+                lineas.append(f"{nombre}: no pude abrir la pestana ({e})")
+                continue
+        fila = _fila_materia(soup_act, clave)
+        if fila == 'NO':
+            continue
+        if fila == 'SIN_CASILLA' or fila.get('disabled'):
+            lineas.append(f"{clave} aparece en {nombre} pero su casilla esta bloqueada (aun no puedes inscribirla)")
+            return None, lineas, None
+        soup_hit, chk = soup_act, fila
+        lineas.append(f"{clave} encontrada en {nombre}")
+        break
+    if soup_hit is None:
+        return None, lineas + [f"{clave} no aparece en Obligatorias, Optativas ni No viables "
+                               f"(aun no se abre o no esta disponible para ti)"], None
 
-    soup_gr = portal.enviar(soup_mat, T_MENU_MAT, 'S', {chk['name']: 'on'})
+    destino, arg = _enlace_grupos(soup_hit)
+    soup_gr = portal.enviar(soup_hit, destino, arg, {chk['name']: 'on'})
     tabla_g = soup_gr.find('table', id=lambda x: x and 'gvOfertaAcademica' in str(x))
     if tabla_g is None:
         raise PortalError("No cargo la lista de grupos de la materia.")
     grupos = leer_grupos(tabla_g)
     cands = candidatos or [(letra, '') for letra in grupos]      # sin lista = el primero libre
-    elegido, lineas = elegir(grupos, cands)
-    return elegido, lineas, soup_gr
+    elegido, l2 = elegir(grupos, cands)
+    return elegido, lineas + l2, soup_gr
 
 
 def guardar_y_verificar(portal, soup_tras_accion, clave, letra, log):
@@ -579,7 +617,7 @@ def registrar(tag, titulo, lineas=None):
     if not token or not canal:
         return
     corrida = os.environ.get('GITHUB_RUN_NUMBER', '-')
-    txt = f"[{tag}] #{corrida} {ahora().strftime('%d/%m %H:%M')} - {titulo}"
+    txt = f"[{tag}] #{corrida} {ahora().strftime('%d/%m %H:%M')} - {('(' + NOMBRE + ') ') if NOMBRE else ''}{titulo}"
     if lineas:
         txt += '\n' + '\n'.join(lineas)
     try:
@@ -631,6 +669,8 @@ def avisar_discord(texto):
 
 
 def abrir_aviso(titulo, cuerpo, prefijo):
+    if NOMBRE:
+        titulo = f"({NOMBRE}) {titulo}"
     """Escribe un .txt en el Escritorio y lo abre con el Bloc de notas."""
     texto = '\n'.join(['=' * 64, f"  {titulo}", f"  {ahora().strftime('%d/%m/%Y %H:%M:%S')}", '=' * 64, ''] + cuerpo + ['', '=' * 64])
     avisar_discord('**' + titulo + '**\n```\n' + '\n'.join(cuerpo[:25]) + '\n```')
@@ -739,7 +779,7 @@ def main(sesion=None):
         return
 
     try:
-        log(f"UACJ Monitor v7 - {ahora().strftime('%d/%m/%Y %H:%M')}")
+        log(f"UACJ Monitor v10{(' - ' + NOMBRE) if NOMBRE else ''} - {ahora().strftime('%d/%m/%Y %H:%M')}")
 
         try:
             cfg = cargar_config()
@@ -763,11 +803,12 @@ def main(sesion=None):
             return
 
         activas = [m for m in cfg['materias']
-                   if m['activa'] and not estado.get(m['id'], {}).get('completo')]
+                   if m['activa'] and not estado.get(m['id'], {}).get('completo')
+                   and not estado.get(m['id'], {}).get('pausada')]
         if not activas:
             log("Nada que monitorear: todas las materias estan completas o desactivadas.")
             heartbeat("TODO COMPLETO", resumen_estado(cfg, estado, {}))
-            registrar("FIN", "Todas las materias estan completas. Monitor terminado.")
+            todo_completo_y_fin(cfg, estado)
             guardar_log(lines)
             return
 
@@ -800,7 +841,11 @@ def main(sesion=None):
             return
 
         resultados, cambios = {}, []
+        empalmes = []
         for mat in activas:
+            if estado.get(mat['id'], {}).get('pausada'):          # pausada por empalme en esta misma corrida
+                log(f"--- {mat['nombre']}: EN PAUSA por empalme de horario ---")
+                continue
             log(f"--- {mat['nombre']} ({mat['clave']}) ---")
             try:
                 res = procesar_materia(portal, mat, soup_proy, log)
@@ -819,11 +864,25 @@ def main(sesion=None):
             if res['completo']:
                 estado[mat['id']] = {'completo': True, 'fecha': ahora().strftime('%d/%m/%Y %H:%M:%S'),
                                      'detalle': res['detalle'][-2] if len(res['detalle']) > 1 else res['detalle'][0]}
+            if res['completo'] and mat.get('empalma') and (not res['cambio'] or res['cambio']['confirmado']):
+                nombres = {x['id']: x['nombre'] for x in cfg['materias']}
+                for otro in mat['empalma']:
+                    if otro in nombres and not estado.get(otro, {}).get('completo') and not estado.get(otro, {}).get('pausada'):
+                        estado[otro] = {'pausada': True, 'fecha': ahora().strftime('%d/%m/%Y %H:%M:%S'),
+                                        'motivo': f"Empalma con {mat['nombre']}"}
+                        empalmes.append((mat['nombre'], nombres[otro]))
             guardar_estado(estado)       # se guarda al instante: si algo truena despues, no se pierde
 
         portal.logout(soup_proy)
         log("Sesion cerrada.")
 
+        for tengo, pausada in empalmes:
+            cuerpo = [f"Ya quedo en el proyecto: {tengo}.",
+                      f"Esa materia se EMPALMA en horario con: {pausada}.",
+                      f"Por eso {pausada} quedo EN PAUSA (el monitor ya no la busca).", "",
+                      f"Decide un nuevo grupo para {pausada} y avisame para reactivarla."]
+            abrir_aviso(f"UACJ - EMPALME: DECIDE OTRO GRUPO PARA {pausada}", cuerpo, 'EMPALME')
+            registrar("AVISO", f"EMPALME: ya esta {tengo}; {pausada} quedo en pausa. Decide un nuevo grupo para {pausada}.")
         if cambios:
             aviso_cambios(cambios, lines)
             heartbeat("CAMBIO REALIZADO", resumen_estado(cfg, estado, resultados))
@@ -831,8 +890,7 @@ def main(sesion=None):
                 registrar("CAMBIO", "CAMBIO DE GRUPO realizado y confirmado", lineas_materias(cfg, estado, resultados))
             else:
                 registrar("ERROR", "Cambio hecho pero NO confirmado: revisa el portal", lineas_materias(cfg, estado, resultados))
-            if all(estado.get(m['id'], {}).get('completo') for m in cfg['materias'] if m['activa']):
-                registrar("FIN", "Todas las materias estan completas. Monitor terminado.")
+            todo_completo_y_fin(cfg, estado)
         else:
             hay_error = any(r['estado'] == 'ERROR' for r in resultados.values())
             heartbeat("CON ERRORES EN ALGUNA MATERIA" if hay_error else "OK - SIN CAMBIOS",
@@ -847,11 +905,35 @@ def main(sesion=None):
         gc.collect()
 
 
+
+def todo_completo_y_fin(cfg, estado):
+    """Marca esta cuenta como terminada y escribe [FIN] solo cuando TODAS las cuentas terminaron."""
+    if all(estado.get(m['id'], {}).get('completo') or estado.get(m['id'], {}).get('pausada')
+           for m in cfg['materias'] if m['activa']):
+        estado['_todo_completo'] = True
+        guardar_estado(estado)
+        otros = []
+        for ruta in TODOS_ESTADOS:
+            if os.path.abspath(ruta) == os.path.abspath(ESTADO_FILE):
+                continue
+            try:
+                with open(ruta, encoding='utf-8') as f:
+                    otros.append(bool(json.load(f).get('_todo_completo')))
+            except Exception:
+                otros.append(False)
+        if all(otros):
+            registrar("FIN", "Todas las materias de todas las cuentas estan completas. Monitor terminado.")
+            return True
+    return False
+
+
 def resumen_estado(cfg, estado, resultados):
     out = []
     for m in cfg['materias']:
         e = estado.get(m['id'], {})
-        if e.get('completo'):
+        if e.get('pausada'):
+            out.append(f"[PAUSADA]  {m['nombre']}: {e.get('motivo', '')} ({e.get('fecha', '')})")
+        elif e.get('completo'):
             out.append(f"[LISTA]    {m['nombre']}: {e.get('detalle', '')} ({e.get('fecha', '')})")
         elif not m['activa']:
             out.append(f"[APAGADA]  {m['nombre']}")
