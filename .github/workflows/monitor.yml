@@ -16,7 +16,10 @@ concurrency:
 jobs:
   revisar:
     runs-on: ubuntu-latest
-    timeout-minutes: 4
+    timeout-minutes: 6
+    env:
+      TIENE_CUENTA_2: ${{ secrets.UACJ_CLAVE_2 }}
+      ESTADOS: estado.json,estado_2.json
     steps:
       - uses: actions/checkout@v4
 
@@ -27,13 +30,30 @@ jobs:
 
       - run: pip install -r requirements.txt
 
-      - name: Revisar el portal
+      - name: Revisar - cuenta 1 (Usuaria1)
         env:
           UACJ_USUARIO: ${{ secrets.UACJ_USUARIO }}
           UACJ_CLAVE: ${{ secrets.UACJ_CLAVE }}
           DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN }}
           DISCORD_CHANNEL_ID: ${{ secrets.DISCORD_CHANNEL_ID }}
           DISCORD_LOG_CHANNEL_ID: ${{ secrets.DISCORD_LOG_CHANNEL_ID }}
+          UACJ_NOMBRE: Usuaria1
+          UACJ_TODOS_ESTADOS: ${{ env.ESTADOS }}
+          UACJ_TZ: America/Ojinaga
+        run: python monitor.py
+
+      - name: Revisar - cuenta 2 (Usuaria2)
+        if: ${{ always() && env.TIENE_CUENTA_2 != '' }}
+        env:
+          UACJ_USUARIO: ${{ secrets.UACJ_USUARIO_2 }}
+          UACJ_CLAVE: ${{ secrets.UACJ_CLAVE_2 }}
+          DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN }}
+          DISCORD_CHANNEL_ID: ${{ secrets.DISCORD_CHANNEL_ID_2 || secrets.DISCORD_CHANNEL_ID }}
+          DISCORD_LOG_CHANNEL_ID: ${{ secrets.DISCORD_LOG_CHANNEL_ID }}
+          UACJ_CONFIG: config_2.ini
+          UACJ_ESTADO: estado_2.json
+          UACJ_NOMBRE: Usuaria2
+          UACJ_TODOS_ESTADOS: ${{ env.ESTADOS }}
           UACJ_TZ: America/Ojinaga
         run: python monitor.py
 
@@ -41,7 +61,7 @@ jobs:
         run: |
           git config user.name "uacj-monitor"
           git config user.email "uacj-monitor@users.noreply.github.com"
-          git add estado.json
+          git add estado.json estado_2.json
           if git diff --cached --quiet; then exit 0; fi
           git commit -m "estado"
           for i in 1 2 3 4; do
@@ -54,7 +74,17 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if python -c "import json,sys; e=json.load(open('estado.json')); sys.exit(0 if all(e.get(k,{}).get('completo') for k in ('CALCULO3','FISICA')) else 1)"; then
+          if python - << 'PY'
+          import json, os, sys
+          archivos = ['estado.json'] + (['estado_2.json'] if os.environ.get('TIENE_CUENTA_2') else [])
+          ok = True
+          for a in archivos:
+              try:
+                  ok = ok and bool(json.load(open(a)).get('_todo_completo'))
+              except Exception:
+                  ok = False
+          sys.exit(0 if ok else 1)
+          PY
+          then
             gh workflow disable "UACJ Monitor" --repo "$GITHUB_REPOSITORY"
           fi
-
